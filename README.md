@@ -80,7 +80,7 @@ pnpm build
 node dist/cli.js --help
 ```
 
-To release, update the version in `package.json` and push a tag `vX.Y.Z`. The release workflow publishes to npm and attaches `shelfofmine.mjs` to the GitHub release.
+To release, set the same version in `package.json` and `CHANGELOG.md`, merge to `main`, and push a tag `vX.Y.Z`. The release workflow checks that the tag matches `package.json`, publishes to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers) (OIDC, no npm token in the repo), and attaches `shelfofmine.mjs` and `bookself.mjs` to the GitHub release.
 
 ## License
 

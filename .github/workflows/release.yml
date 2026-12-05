@@ -4,42 +4,149 @@ on:
     tags: ['v*']
 
 jobs:
-  # Cada instancia de Shelf of Mine descarga este fichero y lo sirve en /cli/shelfofmine.mjs.
-  github:
+  verify:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: La versión del paquete coincide con el tag
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$pkg" != "$tag" ]; then
+            echo "package.json está en $pkg y el tag es $GITHUB_REF_NAME"
+            exit 1
+          fi
+      # npm y github dependen de este job: sin esta sección no se publica.
+      - name: El changelog tiene la sección de esta versión
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '
+            function version_of(line,    s) {
+              if (substr(line, 1, 3) != "## ") return ""
+              s = substr(line, 4)
+              sub(/^[ \t]+/, "", s)
+              if (substr(s, 1, 1) == "[") {
+                sub(/^\[/, "", s)
+                sub(/\].*/, "", s)
+              } else {
+                sub(/[ \t].*/, "", s)
+              }
+              return s
+            }
+            version_of($0) == version { found = 1; next }
+            found && substr($0, 1, 3) == "## " { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "CHANGELOG.md no tiene una sección ## $version"
+            exit 1
+          fi
+      - run: pnpm typecheck
       - run: pnpm test
+      - run: pnpm build
+
+  # Cada instancia de Shelf of Mine descarga este fichero y lo sirve en /cli/shelfofmine.mjs.
+  github:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          # Sin caché: este job genera el fichero que sirven las instancias.
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # bookself.mjs: el mismo fichero con el nombre anterior, para las instancias que aún lo descargan así.
       - run: cp dist/cli.js shelfofmine.mjs && cp dist/cli.js bookself.mjs
-      - run: gh release create "$GITHUB_REF_NAME" shelfofmine.mjs bookself.mjs --generate-notes --verify-tag
+      - name: Notas de esta versión
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '
+            function version_of(line,    s) {
+              if (substr(line, 1, 3) != "## ") return ""
+              s = substr(line, 4)
+              sub(/^[ \t]+/, "", s)
+              if (substr(s, 1, 1) == "[") {
+                sub(/^\[/, "", s)
+                sub(/\].*/, "", s)
+              } else {
+                sub(/[ \t].*/, "", s)
+              }
+              return s
+            }
+            version_of($0) == version { found = 1; next }
+            found && substr($0, 1, 3) == "## " { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "CHANGELOG.md no tiene una sección ## $version"
+            exit 1
+          fi
+      - run: gh release create "$GITHUB_REF_NAME" shelfofmine.mjs bookself.mjs --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # Trusted publishing (OIDC): no npm token in the repo. Configure it once on npmjs.com.
+  # Trusted publishing (OIDC): ningún token de npm en el repositorio.
+  # Configurarlo una vez en npmjs.com: usuario serpean, repositorio shelfofmine-cli,
+  # workflow release.yml, sin environment, y con permiso de `npm publish` directo.
   npm:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      # No volver a pasar registry-url, ni con setup-node v7. v7 ya no exporta
+      # el NODE_AUTH_TOKEN falso de v4–v6, pero registry-url sigue escribiendo
+      # //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN} en el .npmrc. Con el
+      # token vacío npm no usa OIDC y el registro responde 404 o ENEEDAUTH: así
+      # falló la publicación de v0.1.0 y v0.2.0. El registro por defecto ya es
+      # registry.npmjs.org.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # npm >= 11.5 is needed for trusted publishing.
+          # npm >= 11.5.1 hace falta para trusted publishing. Node 24 lo trae.
           node-version: 24
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test
-      - run: npm publish --provenance --access public
+      - run: pnpm build
+      - name: Publicar en npm
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NODE_AUTH_TOKEN está definido; trusted publishing no debe usar un token de npm."
+            exit 1
+          fi
+          if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
+            grep -v '_authToken' "$NPM_CONFIG_USERCONFIG" > "$NPM_CONFIG_USERCONFIG.clean" || true
+            mv "$NPM_CONFIG_USERCONFIG.clean" "$NPM_CONFIG_USERCONFIG"
+          fi
+          pkg=$(node -p "require('./package.json').version")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$pkg" != "$tag" ]; then
+            echo "package.json está en $pkg y el tag es $GITHUB_REF_NAME"
+            exit 1
+          fi
+          npm_version=$(npm --version)
+          node --eval '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.error("npm " + process.argv[1] + " es anterior a 11.5.1");
+              process.exit(1);
+            }
+          ' "$npm_version"
+          npm publish --provenance --access public
